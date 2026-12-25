@@ -1,0 +1,109 @@
+# GAP evaluation
+
+Run the commands from the repository root after configuring the SAM checkpoint
+and inference service as described in the [README](README.md). Preparation
+and scoring use Pillow, VLMEvalKit, pandas, openpyxl and XlsxWriter.
+Follow the dataset providers' terms.
+VLMEvalKit downloads missing benchmark data during preparation. Set `LMUData`
+to an absolute cache directory before preparation and keep it unchanged
+through scoring. The default is `LMUData/` in the project directory.
+
+Use the local vLLM endpoint on port 8001. The mask generator runs on CPU,
+with a fixed seed of 42, and its cache can be reused across all seeds.
+Crop labels are generated once per image per prediction process with
+greedy decoding and seed 0. The reference runs reused these labels on
+disk across seeds. The labels stay out of the route prompts.
+
+## Run one seed
+
+```bash
+python prepare.py POPE
+python masks.py --bench POPE
+python predict.py --bench POPE --seed 42
+python score_main.py POPE --seed 42
+```
+
+Use `HallusionBench` or `AMBER` in place of `POPE` for the other datasets.
+Preparation verifies the benchmark revisions and image files. It writes
+`data/POPE.jsonl` with a string index, an array containing one absolute
+image path and the native question. Answers stay out of the inference
+manifest. The companion `data/POPE.meta` records counts and SHA-256 digests.
+Use a clean cache and regenerate the manifest if the dataset revision or
+image paths change.
+
+The scorer expects one row per index in `results/42/POPE.jsonl` and its
+companion `POPE.config`. It checks each row's model and run fingerprint.
+For external files, `--predictions path/to/file.jsonl` accepts the minimal
+format below. This option skips run fingerprint checks. Keep external
+scores separate from the default runs.
+
+```json
+{"index":"0","bench":"POPE","seed":42,"predictions":{"instruct":"Yes","full":"No"}}
+```
+
+`instruct` denotes direct inference and `full` denotes GAP. To evaluate
+only GAP, pass `--conditions full` to both scoring and aggregation.
+Scoring uses VLMEvalKit's offline `exact_matching` evaluator, then checks
+the native metrics against the extracted answers. Incomplete submissions,
+duplicates and mismatched benchmark or seed identifiers fail validation.
+
+## Read the scores
+
+All scores are percentages. Reports under `scores/main/POPE/42/` include
+the native results and per-class counts. Each method's JSON report points
+to a separate directory containing the evaluation workbook and item records.
+Keep generated data, predictions and score artifacts local. They can contain
+benchmark content, labels and machine-specific paths.
+
+- **POPE** has 5,127 distinct questions on 500 images. A question contributes
+  once to each listed subset. Random, popular and adversarial each have
+  1,500 positive and 1,500 negative entries. `Overall/F1` pools all 9,000
+  entries with Yes as the positive class. `R_prime` counts explicit No
+  answers among absent objects. Unknown answers are incorrect for accuracy
+  and give no credit for absent recall. They count as non-Yes for F1.
+- **HallusionBench** has 951 questions. `aAcc` scores individual responses.
+  `fAcc` and `qAcc` require every response in a figure group or question
+  group to be correct. `mean_a_f_q` averages the three scores equally.
+- **AMBER** covers 14,216 discriminative questions. `Avg ACC` averages
+  Attribute, Existence and Relation accuracy equally. `micro_accuracy`
+  weights every question equally.
+
+## Aggregate three seeds
+
+Repeat prediction and scoring for seeds 43 and 44, then run
+
+```bash
+python score_main.py POPE --aggregate
+```
+
+`scores/main/POPE/summary-full-instruct.csv` and its JSON counterpart
+report each seed, the arithmetic mean and sample standard deviation
+with denominator 2. Aggregation verifies the saved inputs, artifacts
+and evaluator fingerprints. For default runs it also checks the model name,
+source files, mask cache and worker count across seeds. Preserve the
+original files until it finishes. Record the checkpoint revision and the
+server environment separately. A served model name alone cannot identify
+the underlying weights.
+
+## Reference configuration
+
+The prompt file is preserved byte for byte from the image-first configuration.
+The following SHA-256 hashes identify the files used for the reference run.
+The evaluation requirements install VLMEvalKit from its upstream repository.
+Compare the hashes before treating scores from a different release as
+directly comparable.
+
+| File | SHA-256 |
+| --- | --- |
+| `run/template.py` | `e87c132670a4372497412acc83fc2f9f974a8a568d98530e4362294e127c58e8` |
+| `vlmeval/dataset/image_yorn.py` | `c043da9e72cf2ecb70c40d5655df3a9de0a27faaf3c8295339fecc9d0edf7aee` |
+| `vlmeval/dataset/utils/yorn.py` | `9a2aceaa02d5447397e17354d3c846540e7268811d57b4f6882ccb2b94d7dfaf` |
+
+For a grounded example, GAP makes one initialization request, eight
+two-route requests and one refinement request. The caps are 384 tokens
+for initialization, 2,000 per two-route request and 768 for refinement.
+Direct inference has a 4,096-token cap. Crop labeling adds up to three
+16-token requests per distinct image. A cap is an upper bound on generated
+tokens. The two methods do not have equal token budgets.
+
+Run the offline checks with `python -B -m unittest discover -s tests -p test_score.py`.

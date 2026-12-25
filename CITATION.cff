@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use GAP, please cite our NeurIPS 2026 paper."
+title: "GAP — Grounding-Aware Principles"
+type: software
+license: MIT
+repository-code: "https://github.com/BDeMo/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official"
+authors: &authors
+  - family-names: Shi
+    given-names: Mingjia
+  - family-names: He
+    given-names: Yinhan
+  - family-names: Zhu
+    given-names: Yaochen
+  - family-names: Dong
+    given-names: Cassie
+  - family-names: Li
+    given-names: Jundong
+preferred-citation:
+  type: conference-paper
+  title: "Grounding-Aware Principles for Multi-Route Reasoning in Vision-Language Agents"
+  authors: *authors
+  year: 2026
+  conference:
+    name: "Conference on Neural Information Processing Systems"
