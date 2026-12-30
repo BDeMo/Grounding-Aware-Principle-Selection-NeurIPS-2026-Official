@@ -24,6 +24,7 @@ from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 import httpx
 
+from .replicas import ReplicaPool, configured_urls
 from .template import (
     build_init_principles_prompt,
     build_nextgen_principles_prompt,
@@ -36,7 +37,8 @@ from .template import (
 # ==========================================================
 GroundingMaskWithLabel_URL = os.environ.get("GroundingMaskWithLabel_URL", "http://127.0.0.1:8020").rstrip("/")
 
-QWEN_URL = os.environ.get("QWEN_URL", "http://127.0.0.1:8001").rstrip("/")
+QWEN_URLS = configured_urls()
+QWEN_URL = QWEN_URLS[0]
 QWEN_CHAT_PATH = os.environ.get("QWEN_CHAT_PATH", "/v1/chat/completions").strip()
 QWEN_MODEL = os.environ.get("QWEN_MODEL", "Qwen3-VL-8B-Instruct").strip()
 
@@ -73,17 +75,23 @@ if GROUNDING_IMAGE_MODE not in ("single", "batch"):
     GROUNDING_IMAGE_MODE = "single"
 
 app = FastAPI(title="GAP Proxy (discrete levels, multi-image)")
-QWEN_SEM = asyncio.Semaphore(QWEN_CONCURRENCY)
+QWEN_POOL = ReplicaPool(QWEN_URLS, QWEN_CONCURRENCY)
 
 _QWEN_CLIENT: Optional[httpx.AsyncClient] = None
 _GROUND_CLIENT: Optional[httpx.AsyncClient] = None
 
 
+def model_client():
+    return httpx.AsyncClient(timeout=QWEN_TIMEOUT, trust_env=False,
+                             limits=httpx.Limits(max_connections=QWEN_POOL.capacity))
+
+
 @app.on_event("startup")
 async def _startup():
-    global _QWEN_CLIENT, _GROUND_CLIENT
-    _QWEN_CLIENT = httpx.AsyncClient(timeout=QWEN_TIMEOUT)
-    _GROUND_CLIENT = httpx.AsyncClient(timeout=300)
+    global _QWEN_CLIENT, _GROUND_CLIENT, QWEN_POOL
+    QWEN_POOL = ReplicaPool(QWEN_URLS, QWEN_CONCURRENCY)
+    _QWEN_CLIENT = model_client()
+    _GROUND_CLIENT = httpx.AsyncClient(timeout=300, trust_env=False)
 
 
 @app.on_event("shutdown")
@@ -176,15 +184,16 @@ def mask_bbox(mask_l: Image.Image) -> Optional[Tuple[int, int, int, int]]:
 # ==========================================================
 # HTTP calls
 # ==========================================================
-async def call_qwen(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def call_qwen(payload: Dict[str, Any], *, replica=None) -> Dict[str, Any]:
     global _QWEN_CLIENT
-    async with QWEN_SEM:
-        if _QWEN_CLIENT is None:
-            _QWEN_CLIENT = httpx.AsyncClient(timeout=QWEN_TIMEOUT)
-        r = await _QWEN_CLIENT.post(f"{QWEN_URL}{QWEN_CHAT_PATH}", json=payload)
-        if r.status_code >= 400:
-            raise RuntimeError(f"Qwen HTTP {r.status_code}: {r.text}")
-        content = r.json()["choices"][0]["message"]["content"]
+    if _QWEN_CLIENT is None:
+        _QWEN_CLIENT = model_client()
+    if replica is None:
+        replica, = QWEN_POOL.reserve()
+    r = await QWEN_POOL.post(_QWEN_CLIENT, replica, QWEN_CHAT_PATH, payload)
+    if r.status_code >= 400:
+        raise RuntimeError(f"Qwen replica {replica} HTTP {r.status_code}: {r.text}")
+    content = r.json()["choices"][0]["message"]["content"]
 
     txt = (content or "").strip()
     if txt.startswith("```"):
@@ -201,7 +210,7 @@ async def call_qwen(payload: Dict[str, Any]) -> Dict[str, Any]:
 async def call_grounding_amg_single(image_bytes: bytes) -> Dict[str, Any]:
     global _GROUND_CLIENT
     if _GROUND_CLIENT is None:
-        _GROUND_CLIENT = httpx.AsyncClient(timeout=300)
+        _GROUND_CLIENT = httpx.AsyncClient(timeout=300, trust_env=False)
     r = await _GROUND_CLIENT.post(
         f"{GroundingMaskWithLabel_URL}/amg",
         files={"image": ("img.png", image_bytes)},
@@ -218,7 +227,7 @@ async def call_grounding_amg_single(image_bytes: bytes) -> Dict[str, Any]:
 async def call_grounding_amg_batch(images_bytes: List[bytes]) -> List[Dict[str, Any]]:
     global _GROUND_CLIENT
     if _GROUND_CLIENT is None:
-        _GROUND_CLIENT = httpx.AsyncClient(timeout=300)
+        _GROUND_CLIENT = httpx.AsyncClient(timeout=300, trust_env=False)
     files = []
     for k, b in enumerate(images_bytes):
         files.append(("images", (f"img_{k}.png", b, "application/octet-stream")))
@@ -727,9 +736,10 @@ async def vqa(
 
 
 async def search(imgs, question, init_principles_n, return_traces, *,
-                 generate=None, ground_single=None):
+                 generate=None, ground_single=None, replicas=None):
     """Use the same search loop for online VQA and seeded benchmark runs."""
-    generate = generate or call_qwen
+    if generate is None:
+        generate, replicas = call_qwen, QWEN_POOL
     ground_single = ground_single or call_grounding_amg_single
     # 1) grounding per image (single or batch)
     if GROUNDING_IMAGE_MODE == "batch" and len(imgs) > 1:
@@ -802,26 +812,28 @@ async def search(imgs, question, init_principles_n, return_traces, *,
         call_records: List[Dict[str, Any]] = []
         rep_calls_for_consensus: List[Dict[str, Any]] = []
 
+        # A response contains all tau routes for one principle. Reserve the
+        # replicas before scheduling so concurrent questions cannot split the batch.
+        assignments = replicas.reserve(len(x_pop)) if replicas is not None else None
         tasks = []
-        meta = []
-        for pidx, x_i in enumerate(x_pop):
-            payload = build_single_call_multipath_prompt_multi(
-                model=QWEN_MODEL,
-                p=question,
-                grounding_summary=grounding_summary,
-                x_i=x_i,
-                orig_image_data_urls=orig_data_urls,
-                tau=tau,
-            )
-            tasks.append(generate(payload))
-            meta.append((x_i, pidx))
+        async with asyncio.TaskGroup() as group:
+            for pidx, x_i in enumerate(x_pop):
+                payload = build_single_call_multipath_prompt_multi(
+                    model=QWEN_MODEL,
+                    p=question,
+                    grounding_summary=grounding_summary,
+                    x_i=x_i,
+                    orig_image_data_urls=orig_data_urls,
+                    tau=tau,
+                )
+                kwargs = {"replica": assignments[pidx]} if assignments is not None else {}
+                tasks.append(group.create_task(generate(payload, **kwargs)))
 
-        outs = await asyncio.gather(*tasks)
-
+        # Read the completed generation in population order, including for ties.
         parsed_per_principle = []
-        for i, raw in enumerate(outs):
-            x_i, pidx = meta[i]
-            norm = normalize_multipath_out(raw, tau=tau)
+        for pidx, task in enumerate(tasks):
+            x_i = x_pop[pidx]
+            norm = normalize_multipath_out(task.result(), tau=tau)
             paths = norm["paths"]
             div_level = clamp_level(norm["diversity_level"], "low")
 
@@ -956,6 +968,7 @@ async def search(imgs, question, init_principles_n, return_traces, *,
                 "gen": gen,
                 "x_pop": x_pop,
                 "calls_expected_this_gen": len(x_pop),
+                "principle_replicas": assignments,
                 "tau": tau,
 
                 "global_consensus_norm": consensus_norm,
@@ -1068,7 +1081,8 @@ async def search(imgs, question, init_principles_n, return_traces, *,
         "meta": {
             "proxy": "GAP",
             "GroundingMaskWithLabel_URL": GroundingMaskWithLabel_URL,
-            "QWEN_URL": QWEN_URL,
+            "QWEN_URL": replicas.urls[0] if replicas is not None and len(replicas.urls) == 1 else None,
+            "qwen_replicas": len(replicas.urls) if replicas is not None else None,
             "QWEN_CHAT_PATH": QWEN_CHAT_PATH,
             "QWEN_MODEL": QWEN_MODEL,
             "GROUNDING_IMAGE_MODE": GROUNDING_IMAGE_MODE,
@@ -1120,6 +1134,8 @@ def health():
         "discrete_levels": ["low", "medium", "high"],
         "grounding_service": GroundingMaskWithLabel_URL,
         "qwen_model": QWEN_MODEL,
+        "qwen_replicas": len(QWEN_POOL.urls),
+        "concurrency_per_replica": QWEN_CONCURRENCY,
         "grounding_image_mode": GROUNDING_IMAGE_MODE,
         "population": {"MU_PLUS_LAMBDA": MU_PLUS_LAMBDA, "MU": MU, "LAMBDA": LAMBDA},
         "tau": TAU,

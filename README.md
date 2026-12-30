@@ -1,6 +1,6 @@
 # Grounding-Aware Principles for Multi-Route Reasoning in Vision-Language Agents
 
-**NeurIPS 2026** · [Inference](#ask-a-question) · [Evaluation](EVALUATION.md) · [Citation](#citation) · [MIT license](LICENSE)
+**NeurIPS 2026** · [Launchers](#choose-a-launcher) · [Inference](#ask-a-question) · [Evaluation](EVALUATION.md) · [Citation](#citation) · [MIT license](LICENSE)
 
 Mingjia Shi¹, Yinhan He¹, Yaochen Zhu¹, Cassie Dong², Jundong Li¹
 
@@ -23,26 +23,62 @@ export MODEL_ID="$PWD/checkpoints/sam2.1-hiera-large"
 
 Place [SAM 2.1 Hiera Large](https://huggingface.co/facebook/sam2.1-hiera-large) and its processor files in that directory, or point `MODEL_ID` to your own local copy. The benchmark mask generator works offline.
 
-Start [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) in a separate environment with a compatible vLLM installation. You can substitute a local checkpoint path for the first argument. Keep the served model name unchanged.
+## Choose a launcher
+
+| Deployment | Entry point | Default layout |
+| --- | --- | --- |
+| One GPU | [single_gpu.py](scripts/single_gpu.py) | GPU 0, port 8001 |
+| Multiple GPUs on one host | [multi_gpu.py](scripts/multi_gpu.py) | GPUs 0 and 1, ports 8001 and 8002 |
+| Multiple hosts | [multi_node.py](scripts/multi_node.py) | One or more GPUs per host, one client coordinating all hosts |
+
+Run `serve` on Linux in an environment with vLLM. Each GPU loads a full copy of [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct). Use the same checkpoint on every GPU. Pass `--model /path/to/checkpoint` for local weights. Add `--dry-run` to any command to inspect the device mapping and endpoints before launch.
+
+GAP sends one request per principle. The default four principles run concurrently on up to four replicas, with two routes in each response. GAP waits for the entire generation and ranks results in principle order. Additional replicas can handle other questions in parallel.
+
+### One GPU
 
 ```bash
-vllm serve Qwen/Qwen3-VL-8B-Instruct \
-  --served-model-name Qwen3-VL-8B-Instruct \
-  --host 127.0.0.1 --port 8001 --max-model-len 32768 \
-  --max-num-seqs 48 --gpu-memory-utilization 0.74 \
-  --limit-mm-per-prompt '{"image":1,"video":0}' \
-  --enforce-eager --enable-prefix-caching
+python scripts/single_gpu.py serve
 ```
+
+### Multiple GPUs on one host
+
+```bash
+python scripts/multi_gpu.py serve --gpus 0,1,2,3
+```
+
+GPU indices refer to the devices visible to the process. For example, with `CUDA_VISIBLE_DEVICES=3,6`, use `--gpus 0,1`. The first selected device listens on `--base-port` (default 8001) and the rest use consecutive ports. Repeat the same options for the client. Keep ports 8010, 8020 and 8030 free for interactive inference.
+
+### Multiple hosts
+
+Run one command on each host, replacing the example IPs with the hosts' private addresses. Restrict the vLLM ports to trusted clients. The servers receive the original images and prompts.
+
+```bash
+# Host A
+python scripts/multi_node.py serve --host 10.0.0.11 --gpus 0,1
+# Host B
+python scripts/multi_node.py serve --host 10.0.0.12 --gpus 0,1
+```
+
+Wait until every server has loaded the model before running a client. Check each address with `curl -fsS http://10.0.0.11:8001/v1/models`, substituting the host and port. On the client, list all reachable server roots in one variable.
+
+```bash
+URLS=http://10.0.0.11:8001,http://10.0.0.11:8002,http://10.0.0.12:8001,http://10.0.0.12:8002
+```
+
+You can also keep each host's servers on loopback using the single-host launchers and pass the addresses of SSH tunnels to `multi_node.py`.
 
 ## Ask a question
 
-Run each command in its own terminal with `.venv` active. The first service generates masks on CPU, the second labels object crops and the third runs the search. If you use a custom checkpoint path, set `MODEL_ID` in the first terminal.
+With the model servers ready, run each command in a separate terminal on the client with `.venv` active. Set `MODEL_ID` in the first terminal. The first service generates masks on CPU, the proxy labels crops on the first replica and the API runs the search.
 
 ```bash
 DEVICE_ID=-1 python -m uvicorn run.sam_amg:app --host 127.0.0.1 --port 8010
-python -m uvicorn run.proxy_qwen_sam:app --host 127.0.0.1 --port 8020
-python -m uvicorn run.gap:app --host 127.0.0.1 --port 8030
+python scripts/single_gpu.py proxy
+python scripts/single_gpu.py api
 ```
+
+For the four-GPU example, run `python scripts/multi_gpu.py proxy --gpus 0,1,2,3` and `python scripts/multi_gpu.py api --gpus 0,1,2,3` as the last two commands. For multiple hosts, set `URLS` in both terminals and run `python scripts/multi_node.py proxy --urls "$URLS"` and `python scripts/multi_node.py api --urls "$URLS"`. Check the configured replica count at `http://127.0.0.1:8030/health`.
 
 Replace `scene.jpg` with an image on your machine.
 
@@ -53,17 +89,21 @@ curl -fsS http://127.0.0.1:8030/vqa \
   -F 'return_traces=false'
 ```
 
-Read `final_answer` in the JSON response. Set `return_traces=true` to inspect the candidates and selection in each generation. If the grounding model detects no objects, GAP returns `uncertain`.
+Read `final_answer` in the JSON response. Set `return_traces=true` to inspect the candidates and selection in each generation. The zero-based `principle_replicas` indices follow the order of `x_pop`. If the grounding model detects no objects, GAP returns `uncertain`.
 
 ## Reproduce the evaluation
 
-The [evaluation guide](EVALUATION.md) covers POPE, HallusionBench and the discriminative split of AMBER. The batch runner uses the vLLM server on port 8001 and precomputes masks locally. You can skip all three interactive services.
+The [evaluation guide](EVALUATION.md) covers POPE, HallusionBench and the discriminative split of AMBER. Prepare masks and run one prediction process on the client. You can skip all three interactive services.
 
 ```bash
 python -m pip install -r requirements-eval.txt
 python prepare.py POPE
 python masks.py --bench POPE
-python predict.py --bench POPE --seed 42 --limit 2
+
+# Choose one command matching the deployment above.
+python scripts/single_gpu.py predict --bench POPE --seed 42 --limit 2
+python scripts/multi_gpu.py predict --gpus 0,1,2,3 --bench POPE --seed 42 --limit 2
+python scripts/multi_node.py predict --urls "$URLS" --bench POPE --seed 42 --limit 2
 ```
 
 Remove `--limit 2` to run the full benchmark. The direct Instruct baseline and GAP use the same image and question. The two methods have different generation costs. The batch runner records request seeds, token caps and observed token counts for search and direct inference.

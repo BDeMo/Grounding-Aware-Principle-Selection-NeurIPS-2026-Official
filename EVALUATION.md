@@ -8,7 +8,8 @@ VLMEvalKit downloads missing benchmark data during preparation. Set `LMUData`
 to an absolute cache directory before preparation and keep it unchanged
 through scoring. The default is `LMUData/` in the project directory.
 
-Use the local vLLM endpoint on port 8001. The mask generator runs on CPU,
+Choose a [launcher](README.md#choose-a-launcher) and wait for all vLLM
+replicas to load the same checkpoint. The mask generator runs on CPU,
 with a fixed seed of 42, and its cache can be reused across all seeds.
 Crop labels are generated once per image per prediction process with
 greedy decoding and seed 0. The reference runs reused these labels on
@@ -19,9 +20,38 @@ disk across seeds. The labels stay out of the route prompts.
 ```bash
 python prepare.py POPE
 python masks.py --bench POPE
-python predict.py --bench POPE --seed 42
+python scripts/single_gpu.py predict --bench POPE --seed 42
 python score_main.py POPE --seed 42
 ```
+
+For multiple GPUs, replace the prediction step with one of these commands.
+Run it once on the machine holding the data and masks. The client sends
+images to the replicas and writes one set of predictions.
+
+```bash
+# Four GPUs on one host
+python scripts/multi_gpu.py predict --gpus 0,1,2,3 --bench POPE --seed 42
+
+# Two hosts, each serving two GPUs
+URLS=http://10.0.0.11:8001,http://10.0.0.11:8002,http://10.0.0.12:8001,http://10.0.0.12:8002
+python scripts/multi_node.py predict --urls "$URLS" --bench POPE --seed 42
+```
+
+The direct entry point `python predict.py --bench POPE --seed 42` also works.
+It reads `--urls` (alias `--url`), then `QWEN_URLS`, then `QWEN_URL`, falling
+back to `http://127.0.0.1:8001`. Use comma-separated server roots without
+`/v1/chat/completions`. The interactive GAP API reads the same environment
+variables. The proxy uses `QWEN_BASE` or the first replica for crop labeling.
+
+`--workers` controls concurrent questions (default 16). Each replica can
+process up to `QWEN_CONCURRENCY` requests per client process (default 14).
+The client assigns complete principle requests round-robin, waits for all
+responses in a generation and keeps the original order for scoring.
+Each call records a zero-based replica index. Request seeds depend on the
+benchmark, example, run seed and call slot. Retries keep the same replica
+and seed. Preserve the replica count, concurrency, worker count and code
+across resumes and seeds. Save existing results separately before changing
+those settings.
 
 Use `HallusionBench` or `AMBER` in place of `POPE` for the other datasets.
 Preparation verifies the benchmark revisions and image files. It writes

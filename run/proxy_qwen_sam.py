@@ -11,9 +11,10 @@ from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 
 from .common import b64_to_pil, pil_to_data_url
+from .replicas import configured_urls
 
 SAM_BASE = os.environ.get("SAM_BASE", "http://127.0.0.1:8010").rstrip("/")
-QWEN_BASE = os.environ.get("QWEN_BASE", "http://127.0.0.1:8001").rstrip("/")
+QWEN_BASE = (os.environ.get("QWEN_BASE") or configured_urls()[0]).rstrip("/")
 QWEN_PATH = os.environ.get("QWEN_PATH", "/v1/chat/completions").strip()
 QWEN_MODEL = os.environ.get("QWEN_MODEL", "Qwen3-VL-8B-Instruct").strip()
 
@@ -35,6 +36,7 @@ if QWEN_LABEL_MODE not in ("single", "batch"):
 
 app = FastAPI(title="proxy_qwen_sam: SAM(amg) + Qwen labels")
 _session = requests.Session()
+_session.trust_env = False
 
 _label_re = re.compile(r"[^\w\s\-/+]+")
 

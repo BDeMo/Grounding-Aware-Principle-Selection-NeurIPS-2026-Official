@@ -13,6 +13,7 @@ from masks import AMG, PADDING, validate
 from prepare import COUNTS, TSV_SHA256, exclusive, lines, require, sha, signature
 from run import gap
 from run.proxy_qwen_sam import clean_label
+from run.replicas import ReplicaPool, parse_urls
 
 
 def request_seed(seed, benchmark, index, slot):
@@ -51,20 +52,25 @@ def parse_reply(text):
 
 
 class Predictor:
-    def __init__(self, client, bench, seed):
+    def __init__(self, client, bench, seed, replicas=None):
         self.client = client
+        self.replicas = replicas or ReplicaPool(parse_urls(str(client.base_url)), gap.QWEN_CONCURRENCY)
         self.bench = bench
         self.seed = seed
         self.labels = {}
 
-    async def query(self, payload):
+    async def query(self, payload, *, replica=None):
+        # Retries use the same server and payload, including the original seed.
+        if replica is None:
+            replica, = self.replicas.reserve()
         for attempt in range(4):
             try:
-                response = await self.client.post(gap.QWEN_CHAT_PATH, json=payload)
+                response = await self.replicas.post(self.client, replica, gap.QWEN_CHAT_PATH, payload)
                 response.raise_for_status()
                 data = response.json()
                 choice = data["choices"][0]
                 return (choice["message"].get("content") or "").strip(), {
+                    "replica": replica,
                     "finish": choice["finish_reason"],
                     "tokens": data["usage"]["completion_tokens"],
                     "prompt": data["usage"]["prompt_tokens"],
@@ -110,13 +116,17 @@ class Predictor:
         def seed_for(slot):
             return request_seed(self.seed, self.bench, index, slot)
 
-        async def generate(payload):
+        def generate(payload, *, replica=None):
+            # Allocate in population order before the event loop starts the tasks.
             slot = len(calls)
             payload = dict(payload, seed=seed_for(slot))
             entry = dict(slot=slot, seed=payload["seed"], cap=payload["max_tokens"],
                          hash=signature(payload))
             calls.append(entry)
-            answer, meta = await self.query(payload)
+            return send(payload, replica, entry)
+
+        async def send(payload, replica, entry):
+            answer, meta = await self.query(payload, replica=replica)
             entry.update(meta)
             parsed = parse_reply(answer)
             if "_raw" in parsed:
@@ -125,7 +135,7 @@ class Predictor:
 
         base, direct_stats = await self.query(direct(question, raw, 4096, seed_for(0)))
         response = await gap.search([raw], question, gap.MU_PLUS_LAMBDA, True,
-                                    generate=generate, ground_single=ground)
+                                    generate=generate, ground_single=ground, replicas=self.replicas)
         result = json.loads(response.body)
         if labels:
             require(len(calls) == 10 and result["meta"]["final_mode"] == "elite",
@@ -142,6 +152,8 @@ class Predictor:
 
 async def run(args):
     bench = args.bench
+    urls = parse_urls(args.url) if args.url is not None else gap.QWEN_URLS
+    replicas = ReplicaPool(urls, gap.QWEN_CONCURRENCY)
     manifest = Path("data", bench + ".jsonl")
     meta = json.loads(manifest.with_suffix(".meta").read_text(encoding="utf8"))
     rows = list(lines(manifest))
@@ -161,7 +173,8 @@ async def run(args):
     files = [Path(__file__), Path("masks.py"), Path("prepare.py"), *sorted(Path("run").glob("*.py"))]
     config = dict(model=gap.QWEN_MODEL, bench=bench, seed=args.seed, inputs=meta,
                   images=signature(images), masks=signature(masks), limit=args.limit,
-                  workers=args.workers, code={f.name: sha(f) for f in files})
+                  workers=args.workers, replicas=len(urls), concurrency_per_replica=gap.QWEN_CONCURRENCY,
+                  code={f.name: sha(f) for f in files})
     run_id = signature(config)
     dest = Path("smoke" if args.limit else "results", str(args.seed), manifest.name)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -174,8 +187,9 @@ async def run(args):
                 del remaining[record["index"]]
         dest.with_suffix(".config").write_text(json.dumps(config, indent=2), encoding="utf8")
         pending = iter(remaining.values())
-        async with httpx.AsyncClient(base_url=args.url, timeout=1400, trust_env=False) as client:
-            predictor = Predictor(client, bench, args.seed)
+        limits = httpx.Limits(max_connections=replicas.capacity)
+        async with httpx.AsyncClient(timeout=1400, trust_env=False, limits=limits) as client:
+            predictor = Predictor(client, bench, args.seed, replicas)
             with dest.open("a", encoding="utf8") as out:
                 async def worker():
                     for row in pending:
@@ -191,10 +205,11 @@ async def run(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--bench", choices=tuple(COUNTS), required=True)
     parser.add_argument("--seed", type=int, choices=(42, 43, 44), default=42)
-    parser.add_argument("--url", default=gap.QWEN_URL, help="OpenAI-compatible server root")
+    parser.add_argument("--url", "--urls", help="Comma-separated OpenAI-compatible server roots "
+                                               "(default: QWEN_URLS or QWEN_URL)")
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--limit", type=int, default=0, help="Smoke test only, saved under smoke/")
     args = parser.parse_args()

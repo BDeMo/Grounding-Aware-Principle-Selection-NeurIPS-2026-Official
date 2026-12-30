@@ -63,7 +63,7 @@ class GapSearchTests(unittest.IsolatedAsyncioTestCase):
         active = initial
         seen = []
 
-        def model(payload):
+        def model(payload, *, replica=None):
             nonlocal active
             content = payload["messages"][-1]["content"]
             self.assertNotIn("hidden_detector_label", json.dumps(payload))

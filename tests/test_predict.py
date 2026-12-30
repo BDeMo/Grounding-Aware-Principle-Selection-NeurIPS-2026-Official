@@ -1,4 +1,6 @@
 """Exercise a paired benchmark prediction without models or network access."""
+import asyncio
+from collections import Counter
 from contextlib import chdir
 import hashlib
 import json
@@ -12,20 +14,36 @@ import httpx
 from predict import Predictor
 from prepare import sha
 from run import gap
+from run.replicas import ReplicaPool
 from tests.test_gap import png, routes
 
 
 class PredictorTests(unittest.IsolatedAsyncioTestCase):
     async def test_paired_prediction_with_seeded_elite_search(self):
+        await self.check_prediction(["https://mock.invalid"])
+
+    async def test_two_gpus_and_two_nodes_preserve_request_seeds_and_elite(self):
+        for nodes in (1, 2):
+            urls = [f"http://node-{n}.invalid:{p}" for n in range(nodes) for p in (8001, 8002)]
+            with self.subTest(nodes=nodes):
+                await self.check_prediction(urls)
+
+    async def check_prediction(self, urls):
         question = "Is the image blue?"
         image = png("RGB", "blue")
         initial = ["check edges", "inspect center", "compare colors", "inspect corners"]
         new = ["check contrast", "inspect hue"]
         requests = []
+        assigned = []
+        started = finished = 0
+        barriers = [asyncio.Event(), asyncio.Event()]
 
-        def respond(request):
+        async def respond(request):
+            nonlocal started, finished
             payload = json.loads(request.content)
             requests.append(payload)
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            assigned.append(urls.index(str(request.url).removesuffix(request.url.path)))
             content = payload["messages"][-1]["content"]
             cap = payload["max_tokens"]
             if cap == 16:
@@ -38,10 +56,19 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(question, content)
                 answer = json.dumps({"principles": initial})
             elif cap == 768:
+                self.assertEqual(finished, 4)
                 self.assertIn(json.dumps(initial[:2]), content)
                 answer = json.dumps({"new_principles": new})
             else:
                 self.assertEqual(cap, 2000)
+                self.assertIn("Produce exactly 2 distinct reasoning paths", content[1]["text"])
+                generation, position = divmod(started, 4)
+                started += 1
+                # No response can return until all four principles have been sent.
+                if position == 3:
+                    barriers[generation].set()
+                await asyncio.wait_for(barriers[generation].wait(), timeout=3)
+                finished += 1
                 self.assertEqual([part["type"] for part in content], ["image_url", "text"])
                 self.assertEqual(content[0]["image_url"]["url"], gap.data_url_from_png_bytes(image))
                 self.assertIn(question, content[1]["text"])
@@ -71,14 +98,19 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
                 crop_xyxy=[[0, 0, 4, 3]],
             )), encoding="utf8")
             row = dict(index="007", images=[str(src)], question=question)
-            async with httpx.AsyncClient(base_url="https://mock.invalid",
+            replicas = ReplicaPool(urls, 4 // len(urls)) if len(urls) > 1 else None
+            async with httpx.AsyncClient(base_url=urls[0],
                                          transport=httpx.MockTransport(respond)) as client:
-                result = await Predictor(client, "POPE", 43).predict(row)
+                result = await Predictor(client, "POPE", 43, replicas).predict(row)
 
         self.assertEqual((result["index"], result["bench"], result["seed"]), ("007", "POPE", 43))
         self.assertEqual(result["predictions"], {"instruct": "no", "full": "yes"})
         self.assertEqual(result["objects"], 1)
         self.assertEqual(len(result["calls"]), 10)
+        self.assertEqual(finished, 8)
+        self.assertEqual([c["replica"] for c in result["calls"]], assigned[2:])
+        for batch in (assigned[3:7], assigned[8:12]):
+            self.assertEqual(Counter(batch), {i: 4 // len(urls) for i in range(len(urls))})
         self.assertEqual([p["max_tokens"] for p in requests],
                          [16, 4096, 384] + [2000] * 4 + [768] + [2000] * 4)
         self.assertEqual([p["temperature"] for p in requests],
