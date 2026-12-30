@@ -29,6 +29,7 @@ Thumbs.db
 *.tex
 *.bib
 *.pdf
+!/docs/GAP-Camera-Ready.pdf
 *.pptx
 *.xlsx
 *.csv

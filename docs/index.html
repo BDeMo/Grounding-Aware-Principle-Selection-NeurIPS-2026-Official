@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GAP · Grounding-Aware Principles · NeurIPS 2026</title>
+  <meta name="description" content="Camera-ready paper, code and results for Grounding-Aware Principles for Multi-Route Reasoning in Vision-Language Agents, NeurIPS 2026.">
+  <meta name="theme-color" content="#fcfcfa">
+  <meta name="citation_title" content="Grounding-Aware Principles for Multi-Route Reasoning in Vision-Language Agents">
+  <meta name="citation_author" content="Mingjia Shi">
+  <meta name="citation_author" content="Yinhan He">
+  <meta name="citation_author" content="Yaochen Zhu">
+  <meta name="citation_author" content="Cassie Dong">
+  <meta name="citation_author" content="Jundong Li">
+  <meta name="citation_conference_title" content="Advances in Neural Information Processing Systems">
+  <meta name="citation_publication_date" content="2026">
+  <meta name="citation_pdf_url" content="https://bdemo.github.io/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official/GAP-Camera-Ready.pdf">
+  <link rel="canonical" href="https://bdemo.github.io/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official/">
+  <link rel="icon" type="image/svg+xml" href="mark.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="landscape.js" defer></script>
+  <script src="page.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="paper" viewBox="0 0 24 24"><path d="M13 2H5v20h14V8l-6-6ZM13 2v6h6M8 12h8M8 16h6"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H4a1 1 0 0 0-1 1v11h2"/></symbol>
+  </svg>
+  <header>
+    <nav class="wrap" aria-label="Main navigation">
+      <a class="brand" href="#overview" aria-label="GAP home"><img src="mark.svg" width="37" height="34" alt="">GAP</a>
+      <div class="navlinks">
+        <a href="#method">Method</a><a href="#results">Results</a><a href="#citation">Citation</a>
+        <a class="navpdf" href="GAP-Camera-Ready.pdf" target="_blank" rel="noopener">Paper <svg class="icon"><use href="#out"/></svg></a>
+      </div>
+    </nav>
+  </header>
+  <main id="overview">
+    <section class="hero" aria-labelledby="title">
+      <div class="wrap lead">
+        <div class="identity">
+          <div class="venue"><b>NeurIPS 2026</b><span>Camera-ready</span></div>
+          <h1 id="title"><em>Grounding-Aware Principles</em> <span>for Multi-Route Reasoning</span> <span>in Vision-Language Agents</span></h1>
+          <p class="summary">GAP tests several ways to inspect the same image and uses visual evidence to select an answer. The model stays frozen throughout.</p>
+          <div class="authors">
+            <span>Mingjia Shi<sup>1</sup></span><span>Yinhan He<sup>1</sup></span><span>Yaochen Zhu<sup>1</sup></span><span>Cassie Dong<sup>2</sup></span><span>Jundong Li<sup>1</sup></span>
+          </div>
+          <div class="affiliations"><span><sup>1</sup> University of Virginia</span><span><sup>2</sup> Meta</span></div>
+          <div class="actions">
+            <a class="button primary" href="GAP-Camera-Ready.pdf" target="_blank" rel="noopener"><svg class="icon"><use href="#paper"/></svg>Read paper <small>PDF</small></a>
+            <a class="button" href="https://github.com/BDeMo/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official"><svg class="icon"><use href="#code"/></svg>GitHub</a>
+          </div>
+        </div>
+        <div class="art" aria-hidden="true">
+          <svg id="landscape" viewBox="0 0 620 465" fill="none"></svg>
+        </div>
+      </div>
+    </section>
+    <section id="method" class="wrap section">
+      <div class="example">
+        <div class="case-copy">
+          <div class="eyebrow">The problem</div>
+          <h2>What will happen next?</h2>
+          <p>One mistaken observation can steer a long chain of reasoning. In this example, the model mistakes a dinosaur-shaped toothbrush holder for a toy.</p>
+          <div class="answers">
+            <div class="answer"><h3>Long chain of thought</h3>
+              <p>The model imagines a scene staged for a joke and predicts that someone will take a photo. No camera is visible.</p></div>
+            <div class="answer good"><h3>Grounding-Aware Principles</h3>
+              <p>GAP connects the toothbrush in the holder with the running tap and predicts that someone will rinse their mouth.</p></div>
+          </div>
+        </div>
+        <figure class="scene">
+          <div class="photo">
+            <img src="scene.jpg" alt="A dinosaur-shaped holder grips a toothbrush next to a running bathroom tap." width="445" height="304">
+            <span class="spot brush" aria-hidden="true"></span><span class="spot tap" aria-hidden="true"></span>
+          </div>
+          <figcaption>Example from <a href="GAP-Camera-Ready.pdf#page=2" target="_blank" rel="noopener">Figure 2 <svg class="icon"><use href="#out"/></svg></a></figcaption>
+        </figure>
+      </div>
+      <div class="principles">
+        <div class="eyebrow">Method</div>
+        <h2>How GAP selects a principle</h2>
+        <div class="steps">
+          <article>
+            <svg class="diagram" viewBox="0 0 160 66" aria-hidden="true">
+              <rect x="1" y="9" width="61" height="48" rx="5"/><path d="m2 47 17-17 12 12 11-11 19 19"/><circle cx="43" cy="23" r="4" class="warm"/>
+              <path d="M72 33h22m-6-5 6 5-6 5"/><path d="M109 14h44m-44 19h32m-32 19h38" stroke-width="3"/>
+            </svg>
+            <h3>1. Propose reasoning principles</h3>
+            <p>A grounding tool counts objects and records image dimensions. The model uses this summary and the question to propose short instructions, such as checking how objects are used.</p>
+          </article>
+          <article>
+            <svg class="diagram" viewBox="0 0 160 66" aria-hidden="true">
+              <path d="M6 33h18C46 33 41 9 65 9h15m-56 24h56m-56 0c22 0 17 24 41 24h15"/>
+              <path d="M80 9c24 0 18-6 40-6h30M80 9c24 0 18 6 40 6h30M80 33c24 0 18 6 40 6h30M80 33c24 0 18-6 40-6h30M80 57c24 0 18-6 40-6h30M80 57c24 0 18 6 40 6h30"/>
+              <g fill="white"><circle r="4" cx="80" cy="9"/><circle r="4" cx="80" cy="33"/><circle r="4" cx="80" cy="57"/></g><circle class="warm" cx="6" cy="33" r="5"/>
+            </svg>
+            <h3>2. Generate reasoning routes</h3>
+            <p>For each principle, a frozen vision-language model examines the original image. By default, it generates two routes in one response. The route with the lowest reported uncertainty supplies the representative answer.</p>
+          </article>
+          <article>
+            <svg class="diagram" viewBox="0 0 160 66" aria-hidden="true">
+              <path d="M2 12h36m-36 15h53M2 42h26"/><path d="M72 8h42L98 25v11l-9 4V25Z"/><path d="M123 23h16m-6-5 6 5-6 5"/><circle class="warm" cx="151" cy="23" r="5"/>
+              <path d="M94 46q0 13-14 13H13m6-5-6 5 6 5" stroke-dasharray="4 4"/>
+            </svg>
+            <h3>3. Rank and refine</h3>
+            <p>GAP checks object references, agreement across principles, route diversity and uncertainty. It retains the strongest principles, proposes new ones and returns the top principle’s representative answer in the final round.</p>
+          </article>
+        </div>
+        <a class="textlink" href="GAP-Camera-Ready.pdf#page=5" target="_blank" rel="noopener">See the algorithm in the paper <svg class="icon"><use href="#out"/></svg></a>
+      </div>
+    </section>
+    <section class="results section" id="results">
+      <div class="wrap">
+        <div class="eyebrow">Experiments</div>
+        <h2>Results on Qwen3-VL-8B</h2>
+        <div class="tabs" role="group" aria-label="Results view" hidden>
+          <button type="button" aria-controls="objects" aria-pressed="true">Object hallucination</button>
+          <button type="button" aria-controls="general" aria-pressed="false">General performance</button>
+          <button type="button" aria-controls="ablation" aria-pressed="false">Ablations</button>
+        </div>
+        <div class="result" id="objects">
+          <div class="explain">
+            <h3>What changes on object hallucination benchmarks?</h3>
+            <p>Compared with Instruct, GAP gains 7.9 points on HallusionBench and 3.7 on AMBER-d. On POPE, F1 increases by 0.7 points. Recall for present objects rises, while precision and recall for absent objects fall.</p>
+            <a class="textlink" href="GAP-Camera-Ready.pdf#page=8" target="_blank" rel="noopener">Table 2 <svg class="icon"><use href="#out"/></svg></a>
+          </div>
+          <div>
+            <figure class="chart" id="object-chart"></figure>
+            <details><summary>All methods and POPE metrics</summary><div class="table-scroll"></div></details>
+          </div>
+        </div>
+        <div class="result" id="general">
+          <div class="explain">
+            <h3>How well does GAP transfer to other tasks?</h3>
+            <p>Across 14 equally weighted benchmarks, GAP scores 76.82, up 1.46 points over Instruct. MMBench and SEEDBench show the largest gains. ChartQA and BLINK score lower.</p>
+            <p>MME-p and MME-r use different scales and are excluded from the mean.</p>
+            <a class="textlink" href="GAP-Camera-Ready.pdf#page=8" target="_blank" rel="noopener">Table 3 <svg class="icon"><use href="#out"/></svg></a>
+          </div>
+          <div>
+            <figure class="chart" id="average-chart"></figure>
+            <details><summary>All 16 benchmarks</summary><div class="table-scroll"></div></details>
+          </div>
+        </div>
+        <div class="result" id="ablation">
+          <div class="explain">
+            <h3>Do principles matter more on longer routes?</h3>
+            <p>At a 512-token cap, the gap in recall for present objects is 3.1 points. At 4,096 tokens, it grows to 9.0 points. Recall stays above 87% with principles at every cap tested.</p>
+            <a class="textlink" href="GAP-Camera-Ready.pdf#page=9" target="_blank" rel="noopener">Table 4a <svg class="icon"><use href="#out"/></svg></a>
+          </div>
+          <div>
+            <figure class="chart" id="depth-chart"></figure>
+            <details><summary>Effect of removing individual components</summary><div class="table-scroll"></div></details>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="citation" class="wrap section cite">
+      <div><div class="eyebrow">Citation</div><h2>Cite GAP</h2></div>
+      <div class="bib">
+        <button type="button" id="copy-bib" hidden><svg class="icon"><use href="#copy"/></svg><span aria-live="polite">Copy BibTeX</span></button>
+        <pre><code id="bibtex">@inproceedings{shi2026gap,
+  title     = {Grounding-Aware Principles for Multi-Route Reasoning in Vision-Language Agents},
+  author    = {Shi, Mingjia and He, Yinhan and Zhu, Yaochen and Dong, Cassie and Li, Jundong},
+  booktitle = {Advances in Neural Information Processing Systems},
+  year      = {2026}
+}</code></pre>
+      </div>
+    </section>
+  </main>
+  <footer><div class="wrap">
+    <a class="brand" href="#overview"><img src="mark.svg" alt="" width="29" height="26">GAP</a>
+    <span>NeurIPS 2026</span>
+    <a href="GAP-Camera-Ready.pdf" target="_blank" rel="noopener">Camera-ready PDF</a>
+    <a href="https://github.com/BDeMo/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official">GitHub</a>
+    <a href="https://github.com/BDeMo/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official/blob/main/LICENSE">Code license (MIT)</a>
+  </div></footer>
+</body>
+</html>

@@ -1,10 +1,12 @@
 # Grounding-Aware Principles for Multi-Route Reasoning in Vision-Language Agents
 
-**NeurIPS 2026** · [Launchers](#choose-a-launcher) · [Inference](#ask-a-question) · [Evaluation](EVALUATION.md) · [Citation](#citation) · [MIT license](LICENSE)
+**NeurIPS 2026** · [Project page](https://bdemo.github.io/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official/) · [Camera-ready paper (PDF)](https://bdemo.github.io/Grounding-Aware-Principle-Selection-NeurIPS-2026-Official/GAP-Camera-Ready.pdf)
 
 Mingjia Shi¹, Yinhan He¹, Yaochen Zhu¹, Cassie Dong², Jundong Li¹
 
 ¹ University of Virginia · ² Meta
+
+[Launchers](#choose-a-launcher) · [Inference](#ask-a-question) · [Evaluation](EVALUATION.md) · [Citation](#citation) · [MIT license](LICENSE)
 
 **GAP** searches for short reasoning principles at inference time. A frozen grounding model supplies an object count and image dimensions for initialization. Each principle guides multiple reasoning paths over the original image. GAP ranks principles by the validity of their object references, agreement across principles, diversity within a principle and answer uncertainty. It retains the strongest principles and generates new candidates from them.
 
