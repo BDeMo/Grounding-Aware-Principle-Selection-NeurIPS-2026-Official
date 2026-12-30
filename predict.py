@@ -5,6 +5,8 @@ import base64
 import io
 import json
 from pathlib import Path
+from statistics import median
+from time import perf_counter
 
 import httpx
 from PIL import Image
@@ -12,6 +14,7 @@ from PIL import Image
 from masks import AMG, PADDING, validate
 from prepare import COUNTS, TSV_SHA256, exclusive, lines, require, sha, signature
 from run import gap
+from run.parallel_routes import JUDGE_TOKENS, route_caps
 from run.proxy_qwen_sam import clean_label
 from run.replicas import ReplicaPool, parse_urls
 
@@ -52,11 +55,12 @@ def parse_reply(text):
 
 
 class Predictor:
-    def __init__(self, client, bench, seed, replicas=None):
+    def __init__(self, client, bench, seed, replicas=None, *, route_mode=None):
         self.client = client
         self.replicas = replicas or ReplicaPool(parse_urls(str(client.base_url)), gap.QWEN_CONCURRENCY)
         self.bench = bench
         self.seed = seed
+        self.route_mode = gap.ROUTE_MODE if route_mode is None else route_mode
         self.labels = {}
 
     async def query(self, payload, *, replica=None):
@@ -134,11 +138,15 @@ class Predictor:
             return parsed
 
         base, direct_stats = await self.query(direct(question, raw, 4096, seed_for(0)))
+        start = perf_counter()
         response = await gap.search([raw], question, gap.MU_PLUS_LAMBDA, True,
-                                    generate=generate, ground_single=ground, replicas=self.replicas)
+                                    generate=generate, ground_single=ground, replicas=self.replicas,
+                                    route_mode=self.route_mode)
+        search_seconds = perf_counter() - start
         result = json.loads(response.body)
         if labels:
-            require(len(calls) == 10 and result["meta"]["final_mode"] == "elite",
+            expected = 10 if self.route_mode == "joint" else 26
+            require(len(calls) == expected and result["meta"]["final_mode"] == "elite",
                     f"Unexpected inference configuration at {index}")
             traces = result["traces"]
             final = traces[-1]
@@ -147,6 +155,7 @@ class Predictor:
             require(result["final_answer"] == rep["rep_final_answer"], "Elite selection mismatch")
         return dict(index=index, bench=self.bench, seed=self.seed, model=gap.QWEN_MODEL,
                     predictions={"instruct": base or "unknown", "full": result["final_answer"]},
+                    route_mode=self.route_mode, search_seconds=search_seconds,
                     objects=len(labels), calls=calls, instruct=direct_stats)
 
 
@@ -172,11 +181,16 @@ async def run(args):
     masks = {key: sha(Path("masks", key[:2], key + ".json")) for key in set(images.values())}
     files = [Path(__file__), Path("masks.py"), Path("prepare.py"), *sorted(Path("run").glob("*.py"))]
     config = dict(model=gap.QWEN_MODEL, bench=bench, seed=args.seed, inputs=meta,
+                  route_mode=args.route_mode,
                   images=signature(images), masks=signature(masks), limit=args.limit,
                   workers=args.workers, replicas=len(urls), concurrency_per_replica=gap.QWEN_CONCURRENCY,
                   code={f.name: sha(f) for f in files})
+    root = Path("smoke" if args.limit else "results")
+    if args.route_mode == "parallel":
+        root /= "parallel"
+        config.update(route_caps=route_caps(gap.TAU), diversity_cap=JUDGE_TOKENS)
     run_id = signature(config)
-    dest = Path("smoke" if args.limit else "results", str(args.seed), manifest.name)
+    dest = root / str(args.seed) / manifest.name
     dest.parent.mkdir(parents=True, exist_ok=True)
     with exclusive(dest.with_suffix(".lock")):
         remaining = {q["index"]: q for q in rows}
@@ -189,7 +203,7 @@ async def run(args):
         pending = iter(remaining.values())
         limits = httpx.Limits(max_connections=replicas.capacity)
         async with httpx.AsyncClient(timeout=1400, trust_env=False, limits=limits) as client:
-            predictor = Predictor(client, bench, args.seed, replicas)
+            predictor = Predictor(client, bench, args.seed, replicas, route_mode=args.route_mode)
             with dest.open("a", encoding="utf8") as out:
                 async def worker():
                     for row in pending:
@@ -202,12 +216,19 @@ async def run(args):
                     for _ in range(args.workers):
                         group.create_task(worker())
     print(f"{bench} seed {args.seed}: {len(rows)} answers per method in {dest}")
+    if args.limit and args.workers == 1:
+        times = [r["search_seconds"] for r in lines(dest) if r["objects"]]
+        if len(times) > 1:
+            print(f"{args.route_mode} median search latency: {median(times[1:]):.3f}s "
+                  f"({len(times) - 1} grounded questions after one warm-up, excluding crop labels)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--bench", choices=tuple(COUNTS), required=True)
     parser.add_argument("--seed", type=int, choices=(42, 43, 44), default=42)
+    parser.add_argument("--route-mode", choices=gap.ROUTE_MODES, default=gap.ROUTE_MODE,
+                        help="Generate routes together (default) or in separate concurrent requests")
     parser.add_argument("--url", "--urls", help="Comma-separated OpenAI-compatible server roots "
                                                "(default: QWEN_URLS or QWEN_URL)")
     parser.add_argument("--workers", type=int, default=16)

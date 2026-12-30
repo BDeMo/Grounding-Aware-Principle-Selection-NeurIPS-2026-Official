@@ -134,6 +134,8 @@ def launch(mode, args, extra):
         return serve(replicas, urls, args.dry_run)
 
     env = {"QWEN_URLS": ",".join(urls), "QWEN_BASE": urls[0], "QWEN_URL": urls[0]}
+    if args.action in ("api", "predict") and args.route_mode is not None:
+        env["GAP_ROUTE_MODE"] = args.route_mode
     if args.action == "predict":
         cmd = [sys.executable, "predict.py", *extra]
     else:
@@ -174,12 +176,17 @@ def main(mode, argv=None):
             sub.add_argument("--model", default="Qwen/Qwen3-VL-8B-Instruct", help="Model ID or local path")
             if mode == "multi_node":
                 sub.add_argument("--host", required=True, help="Private LAN IP, restricted to trusted clients")
+        if action in ("api", "predict"):
+            sub.add_argument("--route-mode", choices=("joint", "parallel"),
+                             default=os.environ.get("GAP_ROUTE_MODE"),
+                             help="One response per principle or concurrent requests per route "
+                                  "(default: GAP_ROUTE_MODE, otherwise joint)")
         if action == "predict":
             sub.epilog = "Additional arguments such as --bench POPE --seed 42 go to predict.py."
     args, extra = parser.parse_known_args(argv)
     if args.action != "predict" and extra:
         parser.error("unrecognized arguments: " + " ".join(extra))
-    reserved = {"--u", "--ur", "--url", "--urls", "--host", "--gpus", "--base-port", "--model"}
+    reserved = {"--u", "--ur", "--url", "--urls", "--host", "--gpus", "--base-port", "--model", "--route-mode"}
     if any(arg.split("=", 1)[0] in reserved for arg in extra):
         parser.error("Do not override the launcher's deployment options in predict.py")
     try:

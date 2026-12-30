@@ -1,6 +1,8 @@
 """Score GAP and Instruct using VLMEvalKit exact matching.
 
 python score_main.py POPE --seed 42
+python score_main.py POPE --seed 42 --route-mode parallel
+python score_main.py POPE --aggregate --route-mode parallel
 python score_main.py HallusionBench --seed 42 --conditions full
 python score_main.py AMBER --aggregate
 """
@@ -75,15 +77,32 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
 
 
-def prediction_config(source, bench, seed, meta):
+def prediction_config(source, bench, seed, meta, route_mode="joint"):
     config = read(source.with_suffix(".config"))
+    check(config.get("route_mode", "joint") == route_mode,
+          f"Prediction route mode does not match --route-mode {route_mode}: {source}")
     check(config["bench"] == bench and config["seed"] == seed and config["inputs"] == meta
           and config["limit"] == 0 and config["model"] and config["code"]
           and config["masks"] and config["images"], "Invalid run configuration")
     return config
 
 
-def rows(path, bench, seed=None, conditions=(), config=None):
+def prediction_source(args, manifest, meta):
+    base = args.root / "results"
+    if args.route_mode == "parallel":
+        base /= "parallel"
+    source = (args.predictions or (args.results_root or base) / str(args.seed) / manifest.name).resolve()
+    # External files without a sidecar have only the caller's declared mode.
+    if args.predictions and not source.with_suffix(".config").exists():
+        return source, None
+    return source, prediction_config(source, args.bench, args.seed, meta, args.route_mode)
+
+
+def score_dir(args, bench):
+    return args.root / "scores" / ("main" if args.route_mode == "joint" else "parallel") / bench
+
+
+def rows(path, bench, seed=None, conditions=(), config=None, route_mode="joint"):
     result = {}
     run_id = signature(config) if config is not None else None
     with path.open(encoding="utf-8-sig") as f:
@@ -99,6 +118,7 @@ def rows(path, bench, seed=None, conditions=(), config=None):
                 continue
             check(r["seed"] == seed and r.get("bench") == bench
                   and not r.get("error"), f"Seed, benchmark, or execution error at {loc}")
+            check(r.get("route_mode", route_mode) == route_mode, f"Wrong route mode at {loc}")
             if config is not None:
                 check(r.get("run") == run_id and r.get("model") == config["model"],
                       f"Wrong prediction configuration at {loc}")
@@ -275,11 +295,10 @@ def offline(event, args):
 def evaluate(args):
     bench, seed = args.bench, args.seed
     q, meta = inputs(args.root, bench)
-    source = args.predictions or (args.results_root or args.root / "results") / str(seed) / q.name
-    source = source.resolve()
+    source, config = prediction_source(args, q, meta)
     fingerprint = sha(source)
-    config = None if args.predictions else prediction_config(source, bench, seed, meta)
-    prompts, pred = rows(q, bench), rows(source, bench, seed, args.conditions, config)
+    prompts = rows(q, bench)
+    pred = rows(source, bench, seed, args.conditions, config, args.route_mode)
     check(len(prompts) == meta["n"] and prompts.keys() == pred.keys(), "Incomplete or extra predictions")
     sys.addaudithook(offline)
     from vlmeval.dataset import build_dataset, image_yorn
@@ -289,13 +308,13 @@ def evaluate(args):
     frame = ds.data.drop(columns=["image"], errors="ignore").copy()
     check(len(frame) == meta["n"] and set(map(str, frame["index"])) == pred.keys(),
           "Native dataset indices differ from prepared manifest")
-    out = args.root / "scores" / "main" / bench / str(seed)
+    out = score_dir(args, bench) / str(seed)
     out.mkdir(parents=True, exist_ok=True)
     for name in args.conditions:
         dest = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
         r = evaluate_one(ds, frame, bench, name, pred, dest, yorn.YOrN_Extraction)
         check(fingerprint == sha(source) and sha(q) == meta["sha256"], "Changed scoring inputs")
-        r.update(seed=seed, method=name, bench=bench, meta=meta, policy=POLICY,
+        r.update(seed=seed, method=name, bench=bench, route_mode=args.route_mode, meta=meta, policy=POLICY,
                  input_path=str(source), input_sha256=fingerprint, config=config,
                  code={s: sha(p) for s, p in [("score_main", __file__), ("image_yorn", image_yorn.__file__),
                                                ("yorn", yorn.__file__)]})
@@ -308,6 +327,8 @@ def summarize(group):
     check(tuple(r["seed"] for r in group) == SEEDS, "Exactly three seeds required")
     first = group[0]
     for r in group:
+        check(r.get("route_mode", "joint") == first.get("route_mode", "joint"),
+              "Route mode differs across seeds")
         for k in ("method", "bench", "meta", "policy", "code", "n"):
             check(r[k] == first[k], f"Seed protocol mismatch in {k}")
         check(r.get("config") == first.get("config"), "Inference configuration differs across seeds")
@@ -322,7 +343,7 @@ def summarize(group):
 
 def aggregate(args, bench):
     _, meta = inputs(args.root, bench)
-    out = args.root / "scores" / "main" / bench
+    out = score_dir(args, bench)
     digest = {}
     summary = {}
     buffer = io.StringIO()
@@ -335,6 +356,7 @@ def aggregate(args, bench):
         for seed in SEEDS:
             f = out / str(seed) / (name + ".json")
             r = read(f)
+            check(r.get("route_mode", "joint") == args.route_mode, f"Wrong route mode in report {f}")
             check((r["bench"], r["method"], r["seed"], r["n"]) == (bench, name, seed, meta["n"])
                   and r["meta"] == meta and r["policy"] == POLICY, f"Wrong report {f}")
             check(r["code"]["score_main"] == sha(__file__), "Scorer changed. Re-score all seeds.")
@@ -342,9 +364,10 @@ def aggregate(args, bench):
             check(r["code"] == reference, "Evaluator changed across methods")
             p = Path(r["input_path"])
             if r["config"] is not None:
-                check(r["config"] == prediction_config(p, bench, seed, meta),
+                check(r["config"] == prediction_config(p, bench, seed, meta, args.route_mode),
                       "Prediction configuration changed after scoring")
                 r["config"] = {k: v for k, v in r["config"].items() if k != "seed"}
+                r["config"].setdefault("route_mode", "joint")
             current = {"inference": r["config"]}
             protocol = protocol or current
             check(protocol == current, "Inference configuration differs across methods or seeds")
@@ -363,8 +386,8 @@ def aggregate(args, bench):
             w.writerow([bench, name, metric, *stat["values"], stat["mean"], stat["sample_sd"], distinct])
     stem = out / ("summary-" + "-".join(sorted(args.conditions)))
     atomic(stem.with_suffix(".csv"), buffer.getvalue())
-    save(stem.with_suffix(".json"), dict(bench=bench, seeds=SEEDS, meta=meta, code=reference,
-                                        policy=POLICY, methods=summary, **protocol))
+    save(stem.with_suffix(".json"), dict(bench=bench, route_mode=args.route_mode, seeds=SEEDS,
+                                        meta=meta, code=reference, policy=POLICY, methods=summary, **protocol))
     print(stem.with_suffix(".csv"))
 
 
@@ -372,12 +395,15 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
     cli.add_argument("bench", choices=BENCH)
+    cli.add_argument("--route-mode", choices=("joint", "parallel"), default="joint",
+                     help="Use results/ and scores/main/ (joint) or results/parallel/ and scores/parallel/")
     choose = cli.add_mutually_exclusive_group(required=True)
     choose.add_argument("--seed", type=int, choices=SEEDS)
     choose.add_argument("--aggregate", action="store_true")
     ov = cli.add_mutually_exclusive_group()
-    ov.add_argument("--results-root", type=Path)
-    ov.add_argument("--predictions", type=Path)
+    ov.add_argument("--results-root", type=Path, help="Override the directory containing seed subdirectories")
+    ov.add_argument("--predictions", type=Path,
+                    help="Explicit JSONL file. Without a companion .config, the declared mode is unverified.")
     cli.add_argument("--conditions", nargs="+", choices=METHODS, default=METHODS)
     args = cli.parse_args()
     args.root = args.root.resolve()

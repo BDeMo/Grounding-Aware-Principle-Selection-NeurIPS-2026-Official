@@ -33,7 +33,9 @@ Place [SAM 2.1 Hiera Large](https://huggingface.co/facebook/sam2.1-hiera-large) 
 
 Run `serve` on Linux in an environment with vLLM. Each GPU loads a full copy of [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct). Use the same checkpoint on every GPU. Pass `--model /path/to/checkpoint` for local weights. Add `--dry-run` to any command to inspect the device mapping and endpoints before launch.
 
-GAP sends one request per principle. The default four principles run concurrently on up to four replicas, with two routes in each response. GAP waits for the entire generation and ranks results in principle order. Additional replicas can handle other questions in parallel.
+The default `joint` mode reproduces the paper's request structure. Four principles run concurrently, with two routes and a diversity rating in each response. GAP waits for the entire generation and ranks results in principle order.
+
+For independent routes, add `--route-mode parallel` to `api` or `predict` on any launcher. With the default population, this sends eight route requests concurrently per generation. The same model then rates diversity in four concurrent text-only requests, one per principle. This experimental mode can change answers and increases the search cost from 10 to 26 requests per grounded question. See [how to compare latency](EVALUATION.md#optional-parallel-routes).
 
 ### One GPU
 
@@ -89,7 +91,7 @@ curl -fsS http://127.0.0.1:8030/vqa \
   -F 'return_traces=false'
 ```
 
-Read `final_answer` in the JSON response. Set `return_traces=true` to inspect the candidates and selection in each generation. The zero-based `principle_replicas` indices follow the order of `x_pop`. If the grounding model detects no objects, GAP returns `uncertain`.
+Read `final_answer` in the JSON response. Set `return_traces=true` to inspect the candidates and selection in each generation. Joint traces list `principle_replicas` in population order. Parallel traces list `route_replicas[principle][route]` and `diversity_replicas[principle]`. All indices start at zero. If the grounding model detects no objects, GAP returns `uncertain`.
 
 ## Reproduce the evaluation
 

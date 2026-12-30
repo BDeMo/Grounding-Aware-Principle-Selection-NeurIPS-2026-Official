@@ -2,7 +2,9 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import prepare
 import score_main as s
 
@@ -72,6 +74,12 @@ class Tests(unittest.TestCase):
             line=json.dumps(dict(index=1,bench="POPE",seed=42,predictions={"instruct":"yes","full":"unknown"}))
             f.write_text(line+"\n")
             self.assertEqual(s.rows(f,"POPE",42,["full"]),{"1":{"full":"unknown"}})
+            f.write_text(json.dumps(dict(json.loads(line), route_mode="parallel")))
+            with self.assertRaisesRegex(ValueError, "route mode"):
+                s.rows(f, "POPE", 42, ["full"])
+            self.assertEqual(s.rows(f, "POPE", 42, ["full"], route_mode="parallel"),
+                             {"1": {"full": "unknown"}})
+            f.write_text(line + "\n")
             for seed, names in [(43,["full"]),(42,["icd"])]:
                 with self.assertRaises(ValueError):
                     s.rows(f,"POPE",seed,names)
@@ -96,6 +104,75 @@ class Tests(unittest.TestCase):
                     s.rows(path, "POPE", 42, ["full"], config)
             with self.assertRaises(ValueError):
                 s.prediction_config(path, "POPE", 43, {})
+
+    def test_route_mode_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "data" / "POPE.jsonl"
+            args = SimpleNamespace(root=root, seed=42, bench="POPE", route_mode="joint",
+                                   results_root=None, predictions=None)
+            config = dict(bench="POPE", seed=42, inputs={}, model="A", limit=0,
+                          masks="m", images="i", code={"predict.py": "p"})
+            joint = root / "results" / "42" / manifest.name
+            parallel = root / "results" / "parallel" / "42" / manifest.name
+            s.save(joint.with_suffix(".config"), config)
+            s.save(parallel.with_suffix(".config"), dict(config, route_mode="parallel"))
+            self.assertEqual(s.prediction_source(args, manifest, {}), (joint, config))
+            self.assertEqual(s.score_dir(args, "POPE"), root / "scores" / "main" / "POPE")
+            args.route_mode = "parallel"
+            self.assertEqual(s.prediction_source(args, manifest, {})[0], parallel)
+            args.results_root = root / "results"
+            with self.assertRaisesRegex(ValueError, "route mode"):
+                s.prediction_source(args, manifest, {})
+            args.results_root = parallel.parents[1]
+            self.assertEqual(s.prediction_source(args, manifest, {})[0], parallel)
+            args.results_root = None
+            args.predictions = joint
+            with self.assertRaisesRegex(ValueError, "route mode"):
+                s.prediction_source(args, manifest, {})
+            args.predictions = root / "external.jsonl"
+            self.assertEqual(s.prediction_source(args, manifest, {}), (args.predictions, None))
+
+    def test_separate_aggregates(self):
+        meta = {"n": 1}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(s, "inputs", return_value=(None, meta)), \
+                patch("builtins.print"):
+            root = Path(tmp).resolve()
+            args = SimpleNamespace(root=root, conditions=["full"])
+            for mode, folder, value in (("joint", "main", 80), ("parallel", "parallel", 82)):
+                args.route_mode = mode
+                out = root / "scores" / folder / "POPE"
+                for seed in s.SEEDS:
+                    src = root / folder / str(seed) / "POPE.jsonl"
+                    s.save(src, {"index": "1"})
+                    cfg = dict(bench="POPE", seed=seed, inputs=meta, model="A", limit=0,
+                               masks="m", images="i", code={"predict.py": "p"})
+                    if mode != "joint" or seed != 42:  # Old joint configurations omit the mode.
+                        cfg["route_mode"] = mode
+                    s.save(src.with_suffix(".config"), cfg)
+                    items = src.parent / "items.jsonl"
+                    s.save(items, {"index": "1", "correct": True})
+                    report = dict(seed=seed, method="full", bench="POPE", route_mode=mode,
+                                  meta=meta, n=1, n_unknown=0, policy=s.POLICY, config=cfg,
+                                  input_path=str(src), input_sha256=s.sha(src), artifact_dir=str(src.parent),
+                                  artifacts={items.name: s.sha(items)}, code={"score_main": s.sha(s.__file__)},
+                                  scores={"Overall/F1": value})
+                    s.save(out / str(seed) / "full.json", report)
+                s.aggregate(args, "POPE")
+            for folder, value in (("main", 80), ("parallel", 82)):
+                summary = root / "scores" / folder / "POPE" / "summary-full.json"
+                self.assertTrue(summary.with_suffix(".csv").is_file())
+                self.assertEqual(s.read(summary)["methods"]["full"]["metrics"]["Overall/F1"]["mean"], value)
+            args.route_mode = "parallel"
+            path = root / "scores" / "parallel" / "POPE" / "44" / "full.json"
+            report = s.read(path)
+            s.save(path, dict(report, route_mode="joint"))
+            with self.assertRaisesRegex(ValueError, "route mode"):
+                s.aggregate(args, "POPE")
+            s.save(path, report)
+            s.save(Path(report["input_path"]).with_suffix(".config"), dict(report["config"], route_mode="joint"))
+            with self.assertRaisesRegex(ValueError, "route mode"):
+                s.aggregate(args, "POPE")
 
     def test_aggregation(self):
         rows=[dict(method="full",bench="AMBER",n=5,policy={},code={},seed=i,meta={},

@@ -45,7 +45,7 @@ variables. The proxy uses `QWEN_BASE` or the first replica for crop labeling.
 
 `--workers` controls concurrent questions (default 16). Each replica can
 process up to `QWEN_CONCURRENCY` requests per client process (default 14).
-The client assigns complete principle requests round-robin, waits for all
+By default the client assigns complete principle requests round-robin, waits for all
 responses in a generation and keeps the original order for scoring.
 Each call records a zero-based replica index. Request seeds depend on the
 benchmark, example, run seed and call slot. Retries keep the same replica
@@ -64,8 +64,9 @@ image paths change.
 The scorer expects one row per index in `results/42/POPE.jsonl` and its
 companion `POPE.config`. It checks each row's model and run fingerprint.
 For external files, `--predictions path/to/file.jsonl` accepts the minimal
-format below. This option skips run fingerprint checks. Keep external
-scores separate from the default runs.
+format below. A matching `.config` enables run fingerprint checks. For files
+without a configuration or mode field, the scorer relies on the declared
+mode. Keep external scores separate from the default runs.
 
 ```json
 {"index":"0","bench":"POPE","seed":42,"predictions":{"instruct":"Yes","full":"No"}}
@@ -76,6 +77,36 @@ only GAP, pass `--conditions full` to both scoring and aggregation.
 Scoring uses VLMEvalKit's offline `exact_matching` evaluator, then checks
 the native metrics against the extracted answers. Incomplete submissions,
 duplicates and mismatched benchmark or seed identifiers fail validation.
+
+## Optional parallel routes
+
+Omitting `--route-mode` uses `joint` unless you explicitly set
+`GAP_ROUTE_MODE` for inference. Use the same replicas, seed and inputs
+for both runs. These commands assume four servers on one host.
+
+```bash
+python scripts/multi_gpu.py predict --gpus 0,1,2,3 --bench POPE --seed 42 --workers 1 --limit 21 --route-mode joint
+python scripts/multi_gpu.py predict --gpus 0,1,2,3 --bench POPE --seed 42 --workers 1 --limit 21 --route-mode parallel
+```
+
+With one worker, a limited run prints median search latency after the first
+grounded question. The recorded `search_seconds` includes initialization,
+route generation, diversity assessment, refinement and selection. It excludes
+mask preparation, crop labeling and the direct baseline. Runs resume from
+saved predictions, so use fresh output directories for new timings.
+
+In `parallel`, two independent requests each have a 1,000-token completion
+cap per principle. A text-only call to the same model compares their paths
+with a separate 32-token cap. For a single route, diversity is low and the
+comparison is skipped. The standard two-generation search makes 16 route
+calls, eight comparisons, one initialization and one refinement. Repeated
+image inputs and extra calls can offset gains from shorter decoding.
+Evaluate accuracy separately because the sampling procedure changes.
+
+Parallel runs use `smoke/parallel/` or `results/parallel/`. To score full
+runs, pass `--route-mode parallel` to both `python score_main.py POPE --seed 42`
+and `python score_main.py POPE --aggregate`. Parallel reports go to
+`scores/parallel/`. Scoring defaults to `joint` regardless of the environment.
 
 ## Read the scores
 

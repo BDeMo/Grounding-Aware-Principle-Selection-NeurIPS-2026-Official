@@ -28,7 +28,13 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(nodes=nodes):
                 await self.check_prediction(urls)
 
-    async def check_prediction(self, urls):
+    async def test_opt_in_parallel_routes_on_one_and_eight_replicas(self):
+        for count in (1, 8):
+            urls = [f"http://node-{i}.invalid:8001" for i in range(count)]
+            with self.subTest(count=count):
+                await self.check_prediction(urls, parallel=True)
+
+    async def check_prediction(self, urls, parallel=False):
         question = "Is the image blue?"
         image = png("RGB", "blue")
         initial = ["check edges", "inspect center", "compare colors", "inspect corners"]
@@ -37,6 +43,7 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
         assigned = []
         started = finished = 0
         barriers = [asyncio.Event(), asyncio.Event()]
+        batch_size = 8 if parallel else 4
 
         async def respond(request):
             nonlocal started, finished
@@ -56,16 +63,23 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(question, content)
                 answer = json.dumps({"principles": initial})
             elif cap == 768:
-                self.assertEqual(finished, 4)
+                self.assertEqual(finished, batch_size)
                 self.assertIn(json.dumps(initial[:2]), content)
                 answer = json.dumps({"new_principles": new})
+            elif parallel and cap == 32:
+                self.assertIsInstance(content, str)
+                self.assertEqual(payload["model"], gap.QWEN_MODEL)
+                data = json.loads(content)
+                self.assertEqual([p["path_id"] for p in data["paths"]], [0, 1])
+                self.assertEqual([p["r"] for p in data["paths"]], [data["principle"]] * 2)
+                self.assertNotIn("data:image", content)
+                answer = json.dumps({"diversity_level": "high" if data["principle"] == new[1] else "low"})
             else:
-                self.assertEqual(cap, 2000)
-                self.assertIn("Produce exactly 2 distinct reasoning paths", content[1]["text"])
-                generation, position = divmod(started, 4)
+                self.assertEqual(cap, 1000 if parallel else 2000)
+                generation, position = divmod(started, batch_size)
                 started += 1
-                # No response can return until all four principles have been sent.
-                if position == 3:
+                # The full batch must be in flight before any response can return.
+                if position == batch_size - 1:
                     barriers[generation].set()
                 await asyncio.wait_for(barriers[generation].wait(), timeout=3)
                 finished += 1
@@ -74,10 +88,21 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(question, content[1]["text"])
                 self.assertNotIn("hidden_detector_label", content[1]["text"])
                 # A single new principle beats three negative votes on fitness.
-                if new[1] in content[1]["text"]:
-                    answer = json.dumps(routes("yes", "high", "img#0_obj#0"))
+                text = content[1]["text"]
+                principle, = [x for x in initial + new if x in text]
+                paths = (routes("yes", "high", "img#0_obj#0") if principle == new[1]
+                         else routes("no", "low", "img#0_obj#9"))
+                if parallel:
+                    j = position % 2
+                    self.assertIn(f"one path with path_id {j}", text)
+                    self.assertNotIn("diversity_level", text)
+                    # Deliberately give both paths the same ID and return path 1 first.
+                    if not j:
+                        await asyncio.sleep(0.01)
+                    answer = json.dumps({"paths": [dict(paths["paths"][j], path_id=0, r=principle)]})
                 else:
-                    answer = json.dumps(routes("no", "low", "img#0_obj#9"))
+                    self.assertIn("Produce exactly 2 distinct reasoning paths", text)
+                    answer = json.dumps(paths)
             return httpx.Response(200, json={
                 "choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
                 "usage": {"completion_tokens": 3, "prompt_tokens": 17},
@@ -98,29 +123,36 @@ class PredictorTests(unittest.IsolatedAsyncioTestCase):
                 crop_xyxy=[[0, 0, 4, 3]],
             )), encoding="utf8")
             row = dict(index="007", images=[str(src)], question=question)
-            replicas = ReplicaPool(urls, 4 // len(urls)) if len(urls) > 1 else None
+            replicas = ReplicaPool(urls, batch_size // len(urls)) if len(urls) > 1 else None
             async with httpx.AsyncClient(base_url=urls[0],
                                          transport=httpx.MockTransport(respond)) as client:
-                result = await Predictor(client, "POPE", 43, replicas).predict(row)
+                options = {"route_mode": "parallel"} if parallel else {}
+                result = await Predictor(client, "POPE", 43, replicas, **options).predict(row)
 
         self.assertEqual((result["index"], result["bench"], result["seed"]), ("007", "POPE", 43))
         self.assertEqual(result["predictions"], {"instruct": "no", "full": "yes"})
         self.assertEqual(result["objects"], 1)
-        self.assertEqual(len(result["calls"]), 10)
-        self.assertEqual(finished, 8)
+        total = 26 if parallel else 10
+        self.assertEqual(result["route_mode"], "parallel" if parallel else "joint")
+        self.assertGreater(result["search_seconds"], 0)
+        self.assertEqual(len(result["calls"]), total)
+        self.assertEqual(finished, 2 * batch_size)
         self.assertEqual([c["replica"] for c in result["calls"]], assigned[2:])
-        for batch in (assigned[3:7], assigned[8:12]):
-            self.assertEqual(Counter(batch), {i: 4 // len(urls) for i in range(len(urls))})
+        caps = [1000] * 8 + [32] * 4 if parallel else [2000] * 4
+        temps = [0.25] * batch_size + ([0] * 4 if parallel else [])
+        for start in (3, 4 + len(caps)):
+            batch = assigned[start:start + batch_size]
+            self.assertEqual(Counter(batch), {i: batch_size // len(urls) for i in range(len(urls))})
         self.assertEqual([p["max_tokens"] for p in requests],
-                         [16, 4096, 384] + [2000] * 4 + [768] + [2000] * 4)
+                         [16, 4096, 384] + caps + [768] + caps)
         self.assertEqual([p["temperature"] for p in requests],
-                         [0, 0, 0.7] + [0.25] * 4 + [0.8] + [0.25] * 4)
+                         [0, 0, 0.7] + temps + [0.8] + temps)
         seeds = []
-        for slot in range(10):
+        for slot in range(total):
             data = json.dumps([43, ["POPE", "007"], slot], separators=(",", ":")).encode()
             seeds.append(int(hashlib.sha256(data).hexdigest()[:8], 16) % 2147483647)
         self.assertEqual([p["seed"] for p in requests], [0, seeds[0], *seeds])
-        self.assertEqual([c["slot"] for c in result["calls"]], list(range(10)))
+        self.assertEqual([c["slot"] for c in result["calls"]], list(range(total)))
         self.assertEqual([c["seed"] for c in result["calls"]], seeds)
         self.assertTrue(all(c["finish"] == "stop" and "invalid_json" not in c
                             for c in result["calls"]))

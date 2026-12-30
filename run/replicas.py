@@ -1,4 +1,4 @@
-"""Route complete principle requests to independent OpenAI-compatible servers."""
+"""Distribute model requests across independent OpenAI-compatible servers."""
 import asyncio
 import os
 from urllib.parse import urlsplit

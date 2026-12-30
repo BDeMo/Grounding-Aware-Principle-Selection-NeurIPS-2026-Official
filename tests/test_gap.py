@@ -93,6 +93,8 @@ class GapSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ground.await_count, 2)
         self.assertEqual(qwen.await_count, 10)  # initialization, 4 calls, update, 4 calls
+        self.assertEqual(result["meta"]["route_mode"], "joint")
+        self.assertEqual(result["meta"]["calls_total_expected_approx"], 10)
         first, last = result["traces"]
         self.assertCountEqual(seen[:4], initial)
         self.assertCountEqual(seen[4:], retained + new)
@@ -114,6 +116,39 @@ class GapSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["meta"]["objects_total"], 0)
         self.assertEqual(result["final_answer"], "uncertain")
         self.assertEqual(result["final_uncertainty"], "high")
+
+    async def test_parallel_single_route_skips_judge(self):
+        calls = []
+
+        async def generate(payload):
+            calls.append(payload["max_tokens"])
+            if len(calls) == 1:
+                return {"principles": ["a", "b", "c", "d"]}
+            return {"paths": [{"s": {"final_answer": "yes", "uncertainty": "low"}}]}
+
+        async def ground(image):
+            return grounding(image)
+
+        with patch.multiple(gap, ROUTE_MODE="parallel", TAU=1, EVO_GENS=1):
+            response = await gap.search(self.images, "Blue?", 4, True, generate=generate,
+                                        ground_single=ground)
+        result = json.loads(response.body)
+        self.assertEqual(calls, [384] + [2000] * 4)
+        self.assertEqual(result["meta"]["calls_total_expected_approx"], len(calls))
+        self.assertIsNone(result["traces"][0]["diversity_replicas"])
+        self.assertEqual(result["final_answer"], "yes")
+
+    def test_independent_routes_share_one_completion_cap(self):
+        self.assertEqual(gap.route_caps(3), [667, 667, 666])
+        for tau in (0, 2001):
+            with self.assertRaises(ValueError):
+                gap.route_caps(tau)
+
+    async def test_unknown_route_mode_fails_before_grounding(self):
+        with patch.object(gap, "call_grounding_amg_single") as ground:
+            with self.assertRaisesRegex(ValueError, "route_mode"):
+                await gap.search(self.images, "Blue?", 4, False, route_mode="other")
+            ground.assert_not_called()
 
     def test_reference_validity_requires_matching_image_and_object(self):
         labels = {(0, 1): "circle", (1, 0): "triangle"}

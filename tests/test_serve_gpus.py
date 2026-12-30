@@ -44,6 +44,41 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(env["QWEN_URLS"], "http://127.0.0.1:8120,http://127.0.0.1:8121")
             self.assertEqual(env["QWEN_BASE"], "http://127.0.0.1:8120")
 
+    def test_route_modes(self):
+        for mode in ("single_gpu", "multi_gpu", "multi_node"):
+            options = ["--urls", "http://a,http://b"] if mode == "multi_node" else []
+            for action in ("api", "predict"):
+                extra = ["--bench", "POPE"] if action == "predict" else []
+                for route_mode in ("joint", "parallel"):
+                    argv = [action, *options, *extra, "--route-mode", route_mode]
+                    output = io.StringIO()
+                    with self.subTest(mode=mode, action=action, route_mode=route_mode), \
+                            patch.dict(os.environ, GAP_ROUTE_MODE="stale"), \
+                            patch.object(os, "execve") as execute, patch.object(os, "chdir"), \
+                            redirect_stdout(output):
+                        launcher.main(mode, [*argv, "--dry-run"])
+                        execute.assert_not_called()
+                        self.assertIn(f"GAP_ROUTE_MODE={route_mode} ", output.getvalue())
+                        launcher.main(mode, argv)
+                        _, cmd, env = execute.call_args.args
+                        self.assertEqual(env["GAP_ROUTE_MODE"], route_mode)
+                        self.assertNotIn("--route-mode", cmd)
+                        self.assertEqual(os.environ["GAP_ROUTE_MODE"], "stale")
+
+    def test_inherited_route_mode(self):
+        for inherited in ({}, {"GAP_ROUTE_MODE": "parallel"}):
+            with patch.dict(os.environ, inherited, clear=True), patch.object(os, "execve") as execute, \
+                    patch.object(os, "chdir"):
+                launcher.main("single_gpu", ["predict", "--bench", "POPE"])
+                env = execute.call_args.args[2]
+                self.assertEqual(env.get("GAP_ROUTE_MODE"), inherited.get("GAP_ROUTE_MODE"))
+
+    def test_invalid_route_mode(self):
+        for action, value in [("api", "bad"), ("predict", "bad"), ("proxy", "parallel"), ("serve", "joint")]:
+            with self.subTest(action=action), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                launcher.main("single_gpu", [action, "--route-mode", value, "--dry-run"])
+            self.assertEqual(error.exception.code, 2)
+
     def test_invalid_topologies(self):
         for mode, options in [
             ("single_gpu", "serve --gpus 0,1"),

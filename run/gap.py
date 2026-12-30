@@ -24,6 +24,7 @@ from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 import httpx
 
+from .parallel_routes import generate_batch, parallel_generation, route_caps
 from .replicas import ReplicaPool, configured_urls
 from .template import (
     build_init_principles_prompt,
@@ -53,6 +54,10 @@ if MU < 1 or LAMBDA < 1:
 
 EVO_GENS = int(os.environ.get("EVO_GENS", "2"))
 TAU = int(os.environ.get("TAU", "2"))
+ROUTE_MODES = ("joint", "parallel")
+ROUTE_MODE = os.environ.get("GAP_ROUTE_MODE", "joint").strip().lower()
+if ROUTE_MODE not in ROUTE_MODES:
+    raise ValueError("GAP_ROUTE_MODE must be joint or parallel")
 
 QWEN_TIMEOUT = float(os.environ.get("QWEN_TIMEOUT", "120"))
 QWEN_CONCURRENCY = int(os.environ.get("QWEN_CONCURRENCY", "14"))
@@ -736,8 +741,14 @@ async def vqa(
 
 
 async def search(imgs, question, init_principles_n, return_traces, *,
-                 generate=None, ground_single=None, replicas=None):
+                 generate=None, ground_single=None, replicas=None, route_mode=None):
     """Use the same search loop for online VQA and seeded benchmark runs."""
+    mode = ROUTE_MODE if route_mode is None else route_mode
+    if mode not in ROUTE_MODES:
+        raise ValueError("route_mode must be joint or parallel")
+    caps = route_caps(TAU) if mode == "parallel" else None
+    tau = max(1, int(TAU))
+    generations = max(1, EVO_GENS)
     if generate is None:
         generate, replicas = call_qwen, QWEN_POOL
     ground_single = ground_single or call_grounding_amg_single
@@ -775,7 +786,8 @@ async def search(imgs, question, init_principles_n, return_traces, *,
             "final_uncertainty": "high",
             "grounding_summary_optional": grounding_summary,
             "grounding_parse_debug": grounding_parse_debug,
-            "meta": {"objects_total": 0, "proxy": "GAP"},
+            "meta": {"objects_total": 0, "proxy": "GAP", "route_mode": mode,
+                     "calls_total_expected_approx": 0},
         })
 
     # 2) fitness-side diagnostics only (NOT sent to LLM)
@@ -805,35 +817,32 @@ async def search(imgs, question, init_principles_n, return_traces, *,
     last_fit_stats: Dict[str, Any] = {}
     last_fit: Dict[str, int] = {}
 
-    tau = max(1, int(TAU))
-
-    # NOTE: chunking removed in multi-image version; LLM input never uses obj lines.
-    for gen in range(max(1, EVO_GENS)):
+    calls_per_gen = len(x_pop) * (1 if mode == "joint" else tau + int(tau > 1))
+    for gen in range(generations):
         call_records: List[Dict[str, Any]] = []
         rep_calls_for_consensus: List[Dict[str, Any]] = []
 
-        # A response contains all tau routes for one principle. Reserve the
-        # replicas before scheduling so concurrent questions cannot split the batch.
-        assignments = replicas.reserve(len(x_pop)) if replicas is not None else None
-        tasks = []
-        async with asyncio.TaskGroup() as group:
-            for pidx, x_i in enumerate(x_pop):
-                payload = build_single_call_multipath_prompt_multi(
-                    model=QWEN_MODEL,
-                    p=question,
-                    grounding_summary=grounding_summary,
-                    x_i=x_i,
-                    orig_image_data_urls=orig_data_urls,
-                    tau=tau,
-                )
-                kwargs = {"replica": assignments[pidx]} if assignments is not None else {}
-                tasks.append(group.create_task(generate(payload, **kwargs)))
+        if mode == "joint":
+            # Original protocol: all tau paths and their diversity in one response.
+            assignments = replicas.reserve(len(x_pop)) if replicas is not None else None
+            payloads = (build_single_call_multipath_prompt_multi(
+                model=QWEN_MODEL, p=question, grounding_summary=grounding_summary,
+                x_i=x_i, orig_image_data_urls=orig_data_urls, tau=tau,
+            ) for x_i in x_pop)
+            outputs = await generate_batch(generate, payloads, assignments)
+            placement = {"principle_replicas": assignments}
+        else:
+            outputs, placement = await parallel_generation(
+                model=QWEN_MODEL, question=question, summary=grounding_summary,
+                images=orig_data_urls, population=x_pop, caps=caps, generate=generate,
+                replicas=replicas, normalize=normalize_multipath_out,
+            )
 
         # Read the completed generation in population order, including for ties.
         parsed_per_principle = []
-        for pidx, task in enumerate(tasks):
+        for pidx, output in enumerate(outputs):
             x_i = x_pop[pidx]
-            norm = normalize_multipath_out(task.result(), tau=tau)
+            norm = normalize_multipath_out(output, tau=tau)
             paths = norm["paths"]
             div_level = clamp_level(norm["diversity_level"], "low")
 
@@ -967,8 +976,9 @@ async def search(imgs, question, init_principles_n, return_traces, *,
             traces.append({
                 "gen": gen,
                 "x_pop": x_pop,
-                "calls_expected_this_gen": len(x_pop),
-                "principle_replicas": assignments,
+                "calls_expected_this_gen": calls_per_gen,
+                "route_mode": mode,
+                **placement,
                 "tau": tau,
 
                 "global_consensus_norm": consensus_norm,
@@ -1101,11 +1111,12 @@ async def search(imgs, question, init_principles_n, return_traces, *,
 
             "fitness_weights_internal": {"CONS_W": CONS_W, "DIV_W": DIV_W, "UNC_W": UNC_W, "EVID_W": EVID_W},
 
-            "calls_per_gen_expected": len(x_pop),
+            "route_mode": mode,
+            "calls_per_gen_expected": calls_per_gen,
             "calls_total_expected_approx": (
                 1
-                + (EVO_GENS * len(x_pop))
-                + max(0, EVO_GENS - 1)
+                + (generations * calls_per_gen)
+                + (generations - 1)
                 + (1 if USE_FINAL_AGGREGATOR > 0 else 0)
             ),
 
@@ -1139,6 +1150,7 @@ def health():
         "grounding_image_mode": GROUNDING_IMAGE_MODE,
         "population": {"MU_PLUS_LAMBDA": MU_PLUS_LAMBDA, "MU": MU, "LAMBDA": LAMBDA},
         "tau": TAU,
+        "route_mode": ROUTE_MODE,
         "caps": {
             "MAX_OBJECT_TEXT": MAX_OBJECT_TEXT,
             "MAX_IMAGES_TOPK": MAX_IMAGES_TOPK,
